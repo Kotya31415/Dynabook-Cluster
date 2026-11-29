@@ -64,7 +64,7 @@ python3 cluster.py coordinator
 
 ### 2. ワーカーを起動（各タブレット）
 
-`start-worker.bat` をダブルクリックして、コーディネーターの
+`worker.bat` をダブルクリックして、コーディネーターの
 IPアドレスを入力します。手で打つなら:
 
 ```
@@ -200,6 +200,6 @@ cluster> sweep sim.py args.txt
 
 - `cluster.py` — 本体（コーディネーター / ワーカー / 3つのジョブ）
 - `cluster.key` — 共通鍵（親の初回起動で自動生成。各タブレットへコピー）
-- `start-worker.bat` — タブレット用ワーカー起動スクリプト（1プロセス）
+- `worker.bat` — タブレット用ワーカー起動スクリプト（1プロセス）
 - `start-workers.bat` — タブレット用ワーカー起動スクリプト（1台で複数プロセス。N5030は4）
 - `README.md` — このファイル
