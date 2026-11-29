@@ -3,18 +3,8 @@
 """
 cluster.py — 管理者権限なしで動く、純Pythonの学習用クラスター
 
-設計方針（なぜ管理者権限なしで動くか）:
-  - インストール不要の単一ファイル。Python 本体さえユーザーフォルダに
-    入っていれば動く（python.org の通常インストール / winget の
-    ユーザーインストールは管理者権限なしで可能）。
-  - ワーカー（タブレット）はコーディネーターへ「外向き」に接続するだけ。
-    タブレット側で待ち受けポートを開かないので、Windows ファイア
-    ウォールの許可もサービス登録も不要。
-  - MPI の代わりに TCP ソケット + 独自の仕事割り当てで分散する。
-    MS-MPI は smpd サービスの登録に管理者が必要なため不採用。
-
 使い方:
-  コーディネーター（ProDesk や G16 など、自分で管理できるPCで）:
+  コーディネーター:
       python cluster.py coordinator [--port 8760]
       起動後、コンソールでコマンドを打つ:
           workers            接続中のワーカー一覧
@@ -26,8 +16,8 @@ cluster.py — 管理者権限なしで動く、純Pythonの学習用クラス�
           cmds jobs.txt      コマンドファイルの各行を1タスクとして実行
           quit               終了
 
-  ワーカー（各タブレットで）:
-      python cluster.py worker --host <コーディネーターのIP>
+  ワーカー（各タブレット）:
+      python cluster.py worker --host <コーディネーターIP>
 
   自動実行（テスト用）:
       python cluster.py coordinator --expect 3 --auto "pi 3000000"
@@ -35,8 +25,7 @@ cluster.py — 管理者権限なしで動く、純Pythonの学習用クラス�
 認証（v2.2〜）: 接続時に共通鍵（cluster.key）で相互認証し、全メッセージに
 HMAC 署名を付ける。鍵は親の初回起動時に自動生成されるので、そのファイルを
 各タブレットのフォルダにコピーすること。全台が同じ鍵・同じ版でないと
-接続できない。暗号化はしていない（盗聴は防げない）ので、部外者のいる
-ネットワークでは自前ルーター等で閉じた環境にするのが望ましい。
+接続できない。
 """
 
 import argparse
@@ -413,6 +402,10 @@ class Worker:
                 print(f"[worker] 切断されました（{exc}）。3秒後に再接続します…", flush=True)
                 self.solver = None
                 time.sleep(3)
+            except Exception as exc:  # 想定外でもワーカー自体は死なせない
+                print(f"[worker] 予期しないエラー（{exc}）。5秒後に再接続します…", flush=True)
+                self.solver = None
+                time.sleep(5)
 
     def _session(self):
         secret = _read_key_file(self.key_path)
@@ -423,12 +416,23 @@ class Worker:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         _auth_as_worker(sock)  # 親の真正性を確認してから pickle を使う
         send_msg(sock, {"type": "register", "name": self.name,
-                        "cores": os.cpu_count() or 1})
+                        "cores": os.cpu_count() or 1,
+                        "numpy": np is not None})
         print(f"[worker] コーディネーター {self.host}:{self.port} に接続しました"
               f"（名前: {self.name}）", flush=True)
         try:
             while True:
-                msg = recv_msg(sock)
+                try:
+                    msg = recv_msg(sock)
+                except ImportError:
+                    # numpy 入りのジョブデータは、numpy が無いと
+                    # メッセージ自体を復元できない（ModuleNotFoundError）。
+                    # ここで切断すれば親はジョブを中止でき、
+                    # ワーカーは再接続して残れる。
+                    print("[worker] numpy が必要なジョブを受けましたが、この"
+                          "タブレットには numpy が入っていません。"
+                          "「pip install numpy」を実行してください", flush=True)
+                    return False
                 reply = self._handle(msg)
                 if reply is not None:
                     send_msg(sock, reply)
@@ -447,6 +451,8 @@ class Worker:
 
     def _handle(self, msg):
         t = msg.get("type")
+        if t == "ping":
+            return {"type": "pong"}
         if t == "pi":
             inside = pi_chunk(msg["n"], msg["seed"])
             return {"type": "pi_result", "inside": inside, "n": msg["n"]}
@@ -575,7 +581,8 @@ class Coordinator:
                     continue
                 name = f"{reg.get('name', 'worker')}@{addr[0]}"
                 with self.lock:
-                    self.workers.append({"name": name, "conn": conn})
+                    self.workers.append({"name": name, "conn": conn,
+                                         "numpy": bool(reg.get("numpy"))})
                 print(f"[coordinator] ワーカー接続: {name}"
                       f"（現在 {len(self.workers)} 台）", flush=True)
 
@@ -584,6 +591,36 @@ class Coordinator:
     def snapshot(self):
         with self.lock:
             return list(self.workers)
+
+    def _drop(self, wk):
+        with self.lock:
+            if wk in self.workers:
+                self.workers.remove(wk)
+        try:
+            wk["conn"].close()
+        except OSError:
+            pass
+
+    def _prune(self):
+        """ping に答えない（＝切断済みの）ワーカーを一覧から外す。"""
+        for wk in self.snapshot():
+            alive = False
+            try:
+                wk["conn"].settimeout(2.0)
+                send_msg(wk["conn"], {"type": "ping"})
+                rep = recv_msg(wk["conn"])
+                alive = rep.get("type") == "pong"
+            except Exception:
+                alive = False
+            finally:
+                try:
+                    wk["conn"].settimeout(None)
+                except OSError:
+                    pass
+            if not alive:
+                self._drop(wk)
+                print(f"[coordinator] 切断済みワーカーを除外しました: {wk['name']}",
+                      flush=True)
 
     def _send_all(self, targets, msg_fn):
         for i, wk in enumerate(targets):
@@ -752,19 +789,28 @@ class Coordinator:
         # （学校イメージでホスト名が全台同じでも IP は別なので区別できる）。
         return wk_name.rsplit("@", 1)[-1]
 
-    def _pick_workers(self, nx):
+    def _pick_workers(self, nx, need_numpy=False):
         # heat / lbm は領域分割＋毎ステップの境界交換なので、1台の
         # 複数プロセスに細切れにすると通信待ちが増えるだけ。タブレット
         # ごとに先頭の1プロセスだけを使う（pi / sweep は全プロセス使う）。
+        # need_numpy のときは、numpy 入りのワーカーだけを候補にする
+        # （無いワーカーに送るとデータ自体が復元できず落ちるため）。
         seen, picked = set(), []
         for wk in self.snapshot():
+            if need_numpy and not wk.get("numpy"):
+                continue
             host = self._host_of(wk["name"])
             if host in seen:
                 continue
             seen.add(host)
             picked.append(wk)
         if not picked:
-            print("ワーカーが接続していません")
+            if need_numpy and self.snapshot():
+                print("numpy 入りのワーカーがいません。使うタブレットで"
+                      "「pip install numpy」を実行してから、ワーカーを"
+                      "起動し直してください")
+            else:
+                print("ワーカーが接続していません")
             return None
         return picked[: min(len(picked), nx)]
 
@@ -773,7 +819,7 @@ class Coordinator:
         if np is None:
             print("コーディネーター側にも numpy が必要です")
             return
-        targets = self._pick_workers(nx)
+        targets = self._pick_workers(nx, need_numpy=True)
         if targets is None:
             return
         k = len(targets)
@@ -811,7 +857,7 @@ class Coordinator:
         if np is None:
             print("コーディネーター側にも numpy が必要です")
             return
-        targets = self._pick_workers(nx)
+        targets = self._pick_workers(nx, need_numpy=True)
         if targets is None:
             return
         k = len(targets)
@@ -874,11 +920,15 @@ class Coordinator:
             return True
         cmd, args = parts[0], parts[1:]
         try:
+            if cmd in ("pi", "heat", "lbm", "sweep", "cmds"):
+                self._prune()  # 切断済みワーカーを配ってから始める
             if cmd == "workers":
+                self._prune()
                 snap = self.snapshot()
                 hosts = {self._host_of(wk["name"]) for wk in snap}
                 for wk in snap:
-                    print(f"  - {wk['name']}")
+                    tag = "" if wk.get("numpy") else "（numpy なし）"
+                    print(f"  - {wk['name']}{tag}")
                 print(f"合計 {len(snap)} プロセス（{len(hosts)} 台）")
             elif cmd == "pi":
                 self.run_pi(int(args[0]) if args else 10_000_000)
@@ -909,6 +959,7 @@ class Coordinator:
                 print(f"未知のコマンド: {cmd}（workers / pi / heat / lbm / sweep / cmds / quit）")
         except (RuntimeError, ConnectionError, OSError) as exc:
             print(f"ジョブを中止しました: {exc}")
+            self._prune()
         return True
 
 
