@@ -3,8 +3,18 @@
 """
 cluster.py — 管理者権限なしで動く、純Pythonの学習用クラスター
 
+設計方針（なぜ管理者権限なしで動くか）:
+  - インストール不要の単一ファイル。Python 本体さえユーザーフォルダに
+    入っていれば動く（python.org の通常インストール / winget の
+    ユーザーインストールは管理者権限なしで可能）。
+  - ワーカー（タブレット）はコーディネーターへ「外向き」に接続するだけ。
+    タブレット側で待ち受けポートを開かないので、Windows ファイア
+    ウォールの許可もサービス登録も不要。
+  - MPI の代わりに TCP ソケット + 独自の仕事割り当てで分散する。
+    MS-MPI は smpd サービスの登録に管理者が必要なため不採用。
+
 使い方:
-  コーディネーター:
+  コーディネーター（ProDesk や G16 など、自分で管理できるPCで）:
       python cluster.py coordinator [--port 8760]
       起動後、コンソールでコマンドを打つ:
           workers            接続中のワーカー一覧
@@ -16,8 +26,8 @@ cluster.py — 管理者権限なしで動く、純Pythonの学習用クラス�
           cmds jobs.txt      コマンドファイルの各行を1タスクとして実行
           quit               終了
 
-  ワーカー（各タブレット）:
-      python cluster.py worker --host <コーディネーターIP>
+  ワーカー（各タブレットで）:
+      python cluster.py worker --host <コーディネーターのIP>
 
   自動実行（テスト用）:
       python cluster.py coordinator --expect 3 --auto "pi 3000000"
@@ -25,7 +35,8 @@ cluster.py — 管理者権限なしで動く、純Pythonの学習用クラス�
 認証（v2.2〜）: 接続時に共通鍵（cluster.key）で相互認証し、全メッセージに
 HMAC 署名を付ける。鍵は親の初回起動時に自動生成されるので、そのファイルを
 各タブレットのフォルダにコピーすること。全台が同じ鍵・同じ版でないと
-接続できない。
+接続できない。暗号化はしていない（盗聴は防げない）ので、部外者のいる
+ネットワークでは自前ルーター等で閉じた環境にするのが望ましい。
 """
 
 import argparse
@@ -516,10 +527,17 @@ class Worker:
             return snap
 
         before = snapshot()  # 前タスクの成果物と区別するための実行前スナップショット
+        # 子プロセスの入出力は UTF-8 に固定する。Windows の既定（cp932）の
+        # ままだと、スクリプト側の print に cp932 で書けない文字（· など）が
+        # あっただけで UnicodeEncodeError で落ちるため。
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
         try:
             proc = subprocess.run(
                 argv, cwd=self.workdir, capture_output=True, text=True,
-                timeout=msg.get("timeout"),
+                encoding="utf-8", errors="replace",
+                timeout=msg.get("timeout"), env=env,
             )
             rc, out, err = proc.returncode, proc.stdout, proc.stderr
         except Exception as exc:  # 起動失敗（ファイルなし等）も結果として返す
